@@ -1,0 +1,30 @@
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.ipynb_checkpoints/
+
+# Virtual environment
+venv/
+.venv/
+
+data/
+
+# Experiment logs
+wandb/
+
+# Generated results / outputs
+save/
+results/
+temp_planetoid/
+
+# Secrets
+.env
+.env.*
+
+# Editor / system files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
