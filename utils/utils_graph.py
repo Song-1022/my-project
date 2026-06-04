@@ -428,33 +428,48 @@ class DataGraph:
     ):
         if args.nlayers == 1:
             sizes = [30]
-        if args.nlayers == 2:
+        elif args.nlayers == 2:
             if args.dataset in ["reddit", "flickr"]:
                 if args.option == 0:
                     sizes = [15, 8]
-                if args.option == 1:
+                elif args.option == 1:
                     sizes = [20, 10]
-                if args.option == 2:
+                elif args.option == 2:
                     sizes = [25, 10]
+                else:
+                    sizes = [15, 8]
             else:
                 sizes = [10, 5]
+        else:
+            sizes = [10, 5]
 
         if self.class_dict2 is None:
             print(sizes)
             self.class_dict2 = {}
             for i in range(self.nclass):
                 if transductive:
-                    idx_train = np.array(self.idx_train)
+                    idx_train = np.asarray(self.idx_train, dtype=np.int64)
                     idx = idx_train[self.labels_train == i]
                 else:
-                    idx = np.arange(len(self.labels_train))[self.labels_train == i]
-                self.class_dict2[i] = idx
+                    idx = np.arange(len(self.labels_train), dtype=np.int64)[
+                        self.labels_train == i
+                    ]
+
+                self.class_dict2[i] = np.asarray(idx, dtype=np.int64)
 
         if self.samplers is None:
             self.samplers = []
+
+            # PyG/torch_sparse NeighborSampler requires LongTensor indices.
+            # This fixes: RuntimeError: expected scalar type Long but found Int
+            if torch.is_tensor(adj):
+                adj = adj.long()
+
             for i in range(self.nclass):
-                node_idx = torch.LongTensor(self.class_dict2[i])
+                node_idx = torch.as_tensor(self.class_dict2[i], dtype=torch.long)
+
                 if len(node_idx) == 0:
+                    self.samplers.append(None)
                     continue
 
                 self.samplers.append(
@@ -463,16 +478,25 @@ class DataGraph:
                         node_idx=node_idx,
                         sizes=sizes,
                         batch_size=num,
-                        num_workers=8,
+                        num_workers=0,  # Windows 下更稳定；Linux 可改回 8
                         return_e_id=False,
                         num_nodes=adj.size(0),
                         shuffle=True,
                     )
                 )
+
         if features is None:
             batch = np.random.permutation(self.class_dict2[c])[:num]
         else:
             batch = self.get_cluster_centers(self.class_dict2[c], features, num)
+
+        batch = torch.as_tensor(batch, dtype=torch.long)
+
+        if self.samplers[c] is None:
+            raise ValueError(
+                f"No sampler was created for class {c}; this class may have no training nodes."
+            )
+
         out = self.samplers[c].sample(batch)
         return out
 

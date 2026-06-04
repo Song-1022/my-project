@@ -168,6 +168,19 @@ class GCond:
         return labels_syn
 
     def test_with_val(self, verbose=True):
+        """
+        Evaluate synthetic graph.
+
+        如果使用 GSL，则最终 train/test evaluation 优先使用原始图结构：
+            data.adj_train_eval
+            data.adj_full_eval
+
+        这样可以避免 GSL-GCond 在被修改后的 test graph 上评估，
+        保证 baseline 和 GSL-GCond 的评估图结构尽量一致。
+
+        注意：
+        这里仍然保留原来的 Best Test Acc 逻辑，不改成 validation 选择。
+        """
         res = []
 
         data, device = self.data, self.device
@@ -199,10 +212,7 @@ class GCond:
 
         adj_syn = pge.inference(feat_syn)
 
-        # 这里不要保存。
-        # 保存统一放到 train()：
-        #   - eval 阶段保存 best
-        #   - 训练结束保存 final
+        # 如果不学习合成邻接矩阵，则使用空图结构
         if self.args.lr_adj == 0:
             n = len(labels_syn)
             adj_syn = torch.zeros((n, n)).to(device)
@@ -222,7 +232,16 @@ class GCond:
         labels_test = torch.LongTensor(data.labels_test).cuda()
         labels_train = torch.LongTensor(data.labels_train).cuda()
 
-        output = model.predict(data.feat_train, data.adj_train)
+        # ============================================================
+        # Evaluation graph selection
+        # ============================================================
+        # 如果 main_nc.py 里保存了原始图结构，则测试时使用原始图；
+        # 否则退回当前图结构。
+        adj_train_eval = getattr(data, "adj_train_eval", data.adj_train)
+        adj_full_eval = getattr(data, "adj_full_eval", data.adj_full)
+
+        # Train set evaluation
+        output = model.predict(data.feat_train, adj_train_eval)
         loss_train = F.nll_loss(output, labels_train)
         acc_train = utils.accuracy(output, labels_train)
 
@@ -235,7 +254,8 @@ class GCond:
 
         res.append(acc_train.item())
 
-        output = model.predict(data.feat_full, data.adj_full)
+        # Test set evaluation
+        output = model.predict(data.feat_full, adj_full_eval)
         loss_test = F.nll_loss(output[data.idx_test], labels_test)
         acc_test = utils.accuracy(output[data.idx_test], labels_test)
 

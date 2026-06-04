@@ -24,8 +24,6 @@ def load_gsl_function():
     1. apply_gsl
     2. enhance_adj
     3. apply_feature_gsl
-
-    Your structure_learning.py only needs to provide one of them.
     """
     try:
         from structure_learning import apply_gsl
@@ -96,16 +94,51 @@ def edge_sum(adj):
     return float(adj.sum())
 
 
+def call_gsl_function(gsl_func, adj, features, args, labels=None):
+    """
+    Call GSL function with compatibility.
+
+    New structure_learning.py supports:
+        min_sim
+        max_add_ratio
+        labels
+        label_consistent
+
+    Old structure_learning.py may not support them.
+    This wrapper first tries the new arguments, then falls back to old arguments.
+    """
+    try:
+        return gsl_func(
+            adj=adj,
+            features=features,
+            k=args.gsl_k,
+            alpha=args.gsl_alpha,
+            tau=args.gsl_tau,
+            mode=args.gsl_mode,
+            min_sim=args.gsl_min_sim,
+            max_add_ratio=args.gsl_max_add_ratio,
+            labels=labels,
+            label_consistent=args.gsl_label_consistent,
+        )
+    except TypeError:
+        return gsl_func(
+            adj=adj,
+            features=features,
+            k=args.gsl_k,
+            alpha=args.gsl_alpha,
+            tau=args.gsl_tau,
+            mode=args.gsl_mode,
+        )
+
+
 def apply_gsl_to_data(data, data_full, args):
     """
     Apply graph structure learning after data loading and before GCond training.
 
-    It updates:
-    - data_full.adj
-    - data.adj_full, if exists
-    - data.adj_train, if exists
-    - data.adj_val, if exists
-    - data.adj_test, if exists
+    改动点：
+    1. 保存原始图结构，用于最终测试；
+    2. 默认只增强 train-train 子图，避免直接修改 val/test 结构；
+    3. 支持 min_sim 和 max_add_ratio，限制新增边数量。
     """
     gsl_func = load_gsl_function()
 
@@ -114,49 +147,100 @@ def apply_gsl_to_data(data, data_full, args):
         f"[GSL] mode={args.gsl_mode}, "
         f"k={args.gsl_k}, "
         f"alpha={args.gsl_alpha}, "
-        f"tau={args.gsl_tau}"
+        f"tau={args.gsl_tau}, "
+        f"min_sim={args.gsl_min_sim}, "
+        f"max_add_ratio={args.gsl_max_add_ratio}"
     )
+
+    # 保存原始图结构，后面 agent_transduct.py 测试时可以使用
+    if hasattr(data_full, "adj"):
+        data.adj_full_eval = data_full.adj.copy()
+
+    if hasattr(data, "adj_train"):
+        data.adj_train_eval = data.adj_train.copy()
+
+    if hasattr(data, "adj_val"):
+        data.adj_val_eval = data.adj_val.copy()
+
+    if hasattr(data, "adj_test"):
+        data.adj_test_eval = data.adj_test.copy()
+
     print(f"[GSL] Before edges in full graph: {edge_sum(data_full.adj)}")
 
-    try:
-        adj_gsl = gsl_func(
-            adj=data_full.adj,
-            features=data_full.features,
-            k=args.gsl_k,
-            alpha=args.gsl_alpha,
-            tau=args.gsl_tau,
-            mode=args.gsl_mode,
-        )
-    except TypeError:
-        # Compatible with functions whose argument order is:
-        # enhance_adj(features, adj, k, alpha, tau, mode)
-        adj_gsl = gsl_func(
-            features=data_full.features,
-            adj=data_full.adj,
-            k=args.gsl_k,
-            alpha=args.gsl_alpha,
-            tau=args.gsl_tau,
-            mode=args.gsl_mode,
-        )
-
-    data_full.adj = to_scipy_csr(adj_gsl)
-
-    print(f"[GSL] After edges in full graph: {edge_sum(data_full.adj)}")
-
-    # Keep full adjacency synchronized.
-    if hasattr(data, "adj_full"):
-        data.adj_full = data_full.adj
-
-    # For Transd2Ind / transductive setting.
+    # 优先只增强训练节点子图，避免直接改 val/test 结构
     if hasattr(data, "idx_train"):
-        data.adj_train = data_full.adj[np.ix_(data.idx_train, data.idx_train)]
-        print(f"[GSL] After edges in train graph: {edge_sum(data.adj_train)}")
+        idx_train = np.array(data.idx_train)
 
-    if hasattr(data, "idx_val"):
-        data.adj_val = data_full.adj[np.ix_(data.idx_val, data.idx_val)]
+        adj_train_raw = data_full.adj[np.ix_(idx_train, idx_train)]
+        features_train = data_full.features[idx_train]
 
-    if hasattr(data, "idx_test"):
-        data.adj_test = data_full.adj[np.ix_(data.idx_test, data.idx_test)]
+        labels_train = None
+
+        if getattr(args, "gsl_label_consistent", False):
+            if hasattr(data, "labels_train"):
+                labels_train = data.labels_train
+            elif hasattr(data, "labels_full"):
+                labels_train = data.labels_full[idx_train]
+            elif hasattr(data_full, "labels"):
+                labels_train = data_full.labels[idx_train]
+            elif hasattr(data, "labels"):
+                labels_train = data.labels[idx_train]
+
+            if labels_train is None:
+                print("[GSL Warning] Cannot find train labels. Label-consistent GSL disabled.")
+            else:
+                print("[GSL] Train labels found for label-consistent GSL.")
+
+        print(f"[GSL] Before edges in train graph: {edge_sum(adj_train_raw)}")
+
+        adj_train_gsl = call_gsl_function(
+            gsl_func=gsl_func,
+            adj=adj_train_raw,
+            features=features_train,
+            args=args,
+            labels=labels_train,
+        )
+
+        adj_train_gsl = to_scipy_csr(adj_train_gsl)
+
+        print(f"[GSL] After edges in train graph: {edge_sum(adj_train_gsl)}")
+
+        # 只把 train-train 子图替换成 GSL 后的结构
+        adj_full_gsl = data_full.adj.copy().tolil()
+        adj_full_gsl[np.ix_(idx_train, idx_train)] = adj_train_gsl
+        adj_full_gsl = adj_full_gsl.tocsr()
+
+        data_full.adj = adj_full_gsl
+
+        if hasattr(data, "adj_full"):
+            data.adj_full = adj_full_gsl
+
+        data.adj_train = adj_train_gsl
+
+        # val/test 子图保持原始图
+        if hasattr(data, "idx_val"):
+            data.adj_val = data.adj_full_eval[np.ix_(data.idx_val, data.idx_val)]
+
+        if hasattr(data, "idx_test"):
+            data.adj_test = data.adj_full_eval[np.ix_(data.idx_test, data.idx_test)]
+
+        print(f"[GSL] After edges in full graph for training: {edge_sum(data_full.adj)}")
+
+    else:
+        # 兜底：如果没有 idx_train，才对全图做 GSL
+        adj_gsl = call_gsl_function(
+            gsl_func=gsl_func,
+            adj=data_full.adj,
+            features=data_full.features,
+            args=args,
+        )
+
+        data_full.adj = to_scipy_csr(adj_gsl)
+
+        if hasattr(data, "adj_full"):
+            data.adj_full = data_full.adj
+
+        print(f"[GSL] After edges in full graph: {edge_sum(data_full.adj)}")
 
     print("[GSL] Graph structure learning finished.")
 
@@ -198,7 +282,7 @@ def main():
     parser.add_argument("--transductive", type=int, default=1)
     parser.add_argument("--one_step", type=int, default=0)
 
-    # induct
+    # inductive setting
     parser.add_argument("--option", type=int, default=0)
     parser.add_argument("--label_rate", type=float, default=1)
 
@@ -271,11 +355,37 @@ def main():
         choices=["add", "prune", "add_prune"],
         help="GSL mode: add, prune, or add_prune",
     )
+    parser.add_argument(
+        "--gsl_min_sim",
+        type=float,
+        default=0.1,
+        help="minimum similarity threshold for adding GSL edges",
+    )
+    parser.add_argument(
+        "--gsl_max_add_ratio",
+        type=float,
+        default=0.2,
+        help="maximum ratio of added edges compared with original edges",
+    )
+    parser.add_argument(
+        "--gsl_label_consistent",
+        action="store_true",
+        help="only add GSL edges between training nodes with the same label",
+    )
 
     args = parser.parse_args()
 
     # Save GSL command-line values to avoid being overwritten by config/load_config.
-    gsl_keys = {"use_gsl", "gsl_k", "gsl_alpha", "gsl_tau", "gsl_mode"}
+    gsl_keys = {
+        "use_gsl",
+        "gsl_k",
+        "gsl_alpha",
+        "gsl_tau",
+        "gsl_mode",
+        "gsl_min_sim",
+        "gsl_max_add_ratio",
+        "gsl_label_consistent",
+    }
     gsl_cli_values = {key: getattr(args, key) for key in gsl_keys}
 
     # 读取 config.json
@@ -314,6 +424,17 @@ def main():
     torch.cuda.manual_seed(args.seed)
 
     print(args)
+
+    if getattr(args, "use_gsl", False):
+        print(
+            f"[GSL PARAM CHECK] mode={args.gsl_mode}, "
+            f"k={args.gsl_k}, "
+            f"alpha={args.gsl_alpha}, "
+            f"tau={args.gsl_tau}, "
+            f"min_sim={args.gsl_min_sim}, "
+            f"max_add_ratio={args.gsl_max_add_ratio}, "
+            f"label_consistent={args.gsl_label_consistent}"
+        )
 
     if not os.path.exists(args.data_dir):
         os.makedirs(args.data_dir)
